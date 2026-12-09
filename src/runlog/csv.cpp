@@ -6,6 +6,19 @@
 
 namespace thermal {
 
+void write_header(std::ostream& out, const Run& run) {
+    // Only a continued schedule needs the extra provenance line; an
+    // uninterrupted run keeps the plain single-header CSV.
+    if (!run.amendments().empty()) {
+        out << "# case " << run.key();
+        for (const auto& change : run.amendments())
+            out << " amended_at " << change.at << " frame " << change.ordinal << ' '
+                << change.from_key << "->" << change.to_key;
+        out << '\n';
+    }
+    write_header(out, run.config());
+}
+
 void write_header(std::ostream& out, const Case& c) {
     out << "frame,second,phase,min_c,max_c,hot_cell,energy_j,stored_delta_j,load_j"
            ",west_j,east_j,south_j,north_j,signed_step_balance_j,field_balance_j"

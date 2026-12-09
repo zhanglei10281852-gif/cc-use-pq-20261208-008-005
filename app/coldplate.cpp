@@ -1,6 +1,7 @@
 #include "thermal/inspection.hpp"
 #include "thermal/run.hpp"
 #include <charconv>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -21,6 +22,7 @@ namespace fs = std::filesystem;
 constexpr std::string_view usage =
     "Usage: coldplate inspect CASE\n"
     "       coldplate verify CASE CHECKPOINT\n"
+    "       coldplate amend CASE CHECKPOINT UPDATED --at TIME\n"
     "       coldplate run CASE [--csv PATH] [--field PATH] [--checkpoint PATH]\n"
     "                           [--resume PATH] [--frames COUNT]\n";
 
@@ -28,6 +30,15 @@ struct Outputs {
     fs::path csv, field, checkpoint, resume;
     std::optional<std::size_t> frames;
 };
+
+double instant(std::string_view value) {
+    double seconds = 0.;
+    std::istringstream text{std::string(value)};
+    text.imbue(std::locale::classic());
+    if (!(text >> seconds) || !(text >> std::ws).eof() || !std::isfinite(seconds) || seconds < 0.)
+        throw std::invalid_argument("invalid continuation time");
+    return seconds;
+}
 
 std::size_t report_count(std::string_view value) {
     std::size_t number = 0;
@@ -78,23 +89,65 @@ void check_paths(const fs::path& input, const Outputs& out) {
     }
 }
 
-thermal::Case load(const fs::path& path) {
+thermal::Case load(const fs::path& path, std::vector<thermal::Amendment>* amendments = nullptr) {
     std::ifstream source(path);
     if (!source) throw std::runtime_error("cannot open case " + path.string());
-    return thermal::read_case(source);
+    return thermal::read_case(source, amendments);
 }
 
 void restore(thermal::Run& run, const fs::path& path) {
     std::ifstream source(path, std::ios::binary);
     if (!source) throw std::runtime_error("cannot open checkpoint " + path.string());
-    run.resume(thermal::read_checkpoint(source, run.config()));
+    run.resume(thermal::read_checkpoint(source, run.config(), run.amendments()));
+}
+
+// A continuation run keeps its settled state but adopts the revised future
+// plan; the checkpoint must verify against the case as written, including any
+// amendments it already records.
+thermal::Run continuation(const fs::path& input, const fs::path& resume) {
+    std::vector<thermal::Amendment> recorded;
+    const auto scenario = load(input, &recorded);
+    thermal::Run run(scenario, recorded);
+    if (!resume.empty()) restore(run, resume);
+    return run;
+}
+
+void summarize(const thermal::Run& run);
+
+void amend_case(const fs::path& input, const fs::path& checkpoint, const fs::path& updated,
+                double at) {
+    if (same_file(input, updated)) throw std::invalid_argument("updated case aliases accepted case");
+    if (same_file(updated, checkpoint)) throw std::invalid_argument("updated case aliases checkpoint");
+    thermal::Run run = continuation(input, checkpoint);
+    thermal::Run fresh(load(updated));
+    // Validate the revised plan and its amendment trail before touching the
+    // published checkpoint, then stage the combined case.
+    run.extend(fresh.config(), at, run.state().ordinal);
+    thermal::save_checkpoint(checkpoint, run);
+
+    std::ofstream target(updated, std::ios::trunc);
+    if (!target) throw std::runtime_error("cannot open updated case " + updated.string());
+    thermal::write_case(target, run.config());
+    for (const auto& change : run.amendments())
+        target << "amend " << change.from_key << ' ' << change.to_key << ' ' << change.at << ' '
+               << change.ordinal << '\n';
+    target.close();
+    if (!target) throw std::runtime_error("cannot close updated case");
+    summarize(run);
+}
+
+void check_output(std::ofstream& file, const char* message) {
+    file.close();
+    if (!file) throw std::runtime_error(message);
 }
 
 void summarize(const thermal::Run& run) {
     const auto f = run.frame();
-    std::cerr << "case " << thermal::case_key(run.config()) << " frame " << f.ordinal
+    std::cerr << "case " << run.key() << " frame " << f.ordinal
               << " second " << f.time << " phase " << f.stage << " hot_c " << f.extrema.high
               << " load_j " << run.state().balance.load << " field_balance_j " << f.recomputed_balance;
+    for (const auto& change : run.amendments())
+        std::cerr << " amended_at " << change.at << " frame " << change.ordinal;
 #ifdef __linux__
     rusage info{};
     if (getrusage(RUSAGE_SELF, &info) == 0)
@@ -103,15 +156,9 @@ void summarize(const thermal::Run& run) {
     std::cerr << '\n';
 }
 
-void check_output(std::ofstream& file, const char* message) {
-    file.close();
-    if (!file) throw std::runtime_error(message);
-}
-
 void run_simulation(const fs::path& input, const Outputs& settings) {
     check_paths(input, settings);
-    thermal::Run run(load(input));
-    if (!settings.resume.empty()) restore(run, settings.resume);
+    thermal::Run run = continuation(input, settings.resume);
 
     std::ofstream output;
     std::ostream* stream = &std::cout;
@@ -120,7 +167,7 @@ void run_simulation(const fs::path& input, const Outputs& settings) {
         if (!output) throw std::runtime_error("cannot open CSV output");
         stream = &output;
     }
-    thermal::write_header(*stream, run.config());
+    thermal::write_header(*stream, run);
     if (settings.resume.empty())
         thermal::write_frame(*stream, run.frame(), run.state());
     const auto limit = settings.frames.value_or(thermal::max_steps);
@@ -159,9 +206,20 @@ int main(int argc, char** argv) {
             const auto scenario = load(input);
             thermal::write_plan(std::cout, scenario, thermal::inspect(scenario));
         } else if (action == "verify" && argc == 4) {
-            thermal::Run run(load(input));
-            restore(run, argv[3]);
+            thermal::Run run = continuation(input, argv[3]);
             summarize(run);
+        } else if (action == "amend") {
+            double at = 0.;
+            bool chosen = false;
+            for (int i = 5; i < argc; i += 2) {
+                if (i + 1 == argc) throw std::invalid_argument("missing value for --at");
+                if (std::string_view(argv[i]) != "--at" || chosen)
+                    throw std::invalid_argument("amend accepts exactly one --at TIME");
+                at = instant(argv[i + 1]);
+                chosen = true;
+            }
+            if (argc < 6 || !chosen) throw std::invalid_argument("amend needs UPDATED and --at TIME");
+            amend_case(input, argv[3], argv[4], at);
         } else if (action == "run") {
             run_simulation(input, options(argc, argv));
         } else {

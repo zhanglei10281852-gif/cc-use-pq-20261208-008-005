@@ -27,6 +27,17 @@ bool is_label(const std::string& text) {
     return !text.empty() && text.size() <= 40 && text.find_first_not_of(legal) == std::string::npos;
 }
 
+bool is_key(const std::string& text) {
+    if (text.size() != 16) return false;
+    for (char c : text)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+
+bool finite_rect(Rect r) {
+    return std::isfinite(r.x0) && std::isfinite(r.y0) && std::isfinite(r.x1) && std::isfinite(r.y1);
+}
+
 void material_ok(Material material) {
     require(interval(material.conductivity, 1e-6, 1e6), "conductivity outside allowed range");
     require(interval(material.volumetric_capacity, 1., 1e10), "volumetric capacity outside allowed range");
@@ -70,12 +81,38 @@ Boundary read_boundary(std::istringstream& row) {
     return value;
 }
 
+bool same_schedule(const Phase& a, const Phase& b) {
+    for (std::size_t e = 0; e < a.boundaries.size(); ++e) {
+        const auto& x = a.boundaries[e];
+        const auto& y = b.boundaries[e];
+        if (x.kind != y.kind || x.value != y.value || x.film_coefficient != y.film_coefficient)
+            return false;
+    }
+    if (a.loads.size() != b.loads.size()) return false;
+    std::vector<const Load*> left, right;
+    for (const auto& load : a.loads) left.push_back(&load);
+    for (const auto& load : b.loads) right.push_back(&load);
+    const auto by_name = [](const Load* x, const Load* y) { return x->name < y->name; };
+    std::sort(left.begin(), left.end(), by_name);
+    std::sort(right.begin(), right.end(), by_name);
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        const auto& x = *left[i];
+        const auto& y = *right[i];
+        if (x.name != y.name || x.watts != y.watts ||
+            x.region.x0 != y.region.x0 || x.region.y0 != y.region.y0 ||
+            x.region.x1 != y.region.x1 || x.region.y1 != y.region.y1)
+            return false;
+    }
+    return true;
+}
+
 void print_rect(std::ostream& out, Rect r) {
     out << r.x0 << ' ' << r.y0 << ' ' << r.x1 << ' ' << r.y1;
 }
 
 struct CaseReader {
     Case output;
+    std::vector<Amendment> amendments;
     std::set<std::string> singleton;
     std::array<bool, 4> has_side{};
     std::size_t line = 0;
@@ -139,6 +176,11 @@ struct CaseReader {
             load.region = read_rect(row);
             require(bool(row >> load.watts), "expected load watts");
             active().loads.push_back(std::move(load));
+        } else if (tag == "amend") {
+            Amendment change{};
+            require(bool(row >> change.from_key >> change.to_key >> change.at >> change.ordinal),
+                    "expected amend from_key to_key at_s ordinal");
+            amendments.push_back(change);
         } else {
             throw std::runtime_error("unknown directive " + tag);
         }
@@ -147,6 +189,42 @@ struct CaseReader {
     }
 };
 } // namespace
+
+void write_phases(std::ostream& out, const std::vector<Phase>& phases) {
+    // Adjacent rows carrying the same schedule are one physical stage; the
+    // canonical export merges them so a schedule system that splits or merges
+    // a constant stage yields the same case identity.
+    std::vector<const Phase*> stages;
+    for (const auto& phase : phases) {
+        if (!stages.empty() && phase.start != stages.back()->start &&
+            same_schedule(*stages.back(), phase))
+            continue;
+        stages.push_back(&phase);
+    }
+    for (const auto* stage : stages) {
+        const auto& phase = *stage;
+        out << "phase " << phase.start << '\n';
+        for (Edge edge : {Edge::west, Edge::east, Edge::south, Edge::north}) {
+            const auto b = phase.boundaries[static_cast<std::size_t>(edge)];
+            out << "side " << name(edge) << ' ' << name(b.kind);
+            if (b.kind != BoundaryKind::insulated) out << ' ' << b.value;
+            if (b.kind == BoundaryKind::film) out << ' ' << b.film_coefficient;
+            out << '\n';
+        }
+        // Load order carries no physical meaning; sort by name so a reordered
+        // export of the same schedule keeps the same identity.
+        std::vector<const Load*> ordered;
+        ordered.reserve(phase.loads.size());
+        for (const auto& load : phase.loads) ordered.push_back(&load);
+        std::stable_sort(ordered.begin(), ordered.end(),
+                         [](const Load* a, const Load* b) { return a->name < b->name; });
+        for (const auto* load : ordered) {
+            out << "load " << load->name << ' ';
+            print_rect(out, load->region);
+            out << ' ' << load->watts << '\n';
+        }
+    }
+}
 
 double overlap(Rect a, Rect b) {
     const double dx = std::min(a.x1, b.x1) - std::max(a.x0, b.x0);
@@ -188,6 +266,8 @@ void validate(const Case& input) {
             "invalid linear solver tolerance or iteration limit");
     require(input.tiles.size() <= 256 && input.probes.size() <= 128 && input.phases.size() <= 4096,
             "case exceeds supported counts");
+    for (const auto& tile : input.tiles)
+        require(finite_rect(tile.region), "tile rectangle is not finite");
     require(!input.phases.empty() && input.phases.front().start == 0., "first phase must start at zero");
     for (const auto& tile : input.tiles) {
         region_ok(tile.region, input);
@@ -207,6 +287,7 @@ void validate(const Case& input) {
         require(phase.loads.size() <= 256, "too many loads in one phase");
         labels.clear();
         for (const auto& load : phase.loads) {
+            require(finite_rect(load.region), "load rectangle is not finite");
             region_ok(load.region, input);
             require(is_label(load.name) && labels.insert(load.name).second, "invalid or duplicate load name");
             require(interval(load.watts, 0., 1e9), "load power outside supported range");
@@ -230,7 +311,7 @@ void validate(const Case& input) {
     }
 }
 
-Case read_case(std::istream& stream) {
+Case read_case(std::istream& stream, std::vector<Amendment>* amendments) {
     CaseReader parser;
     std::string line;
     while (std::getline(stream, line)) {
@@ -251,7 +332,15 @@ Case read_case(std::istream& stream) {
     require(stream.eof(), "failed to read case");
     require(parser.singleton.size() == 4, "case needs grid, initial, substrate and clock");
     validate(parser.output);
+    require(parser.amendments.size() <= 256, "too many amendments");
+    for (const auto& change : parser.amendments)
+        require(is_key(change.from_key) && is_key(change.to_key), "invalid amendment key");
+    if (amendments) *amendments = std::move(parser.amendments);
     return parser.output;
+}
+
+Case read_case(std::istream& stream) {
+    return read_case(stream, nullptr);
 }
 
 void write_case(std::ostream& out, const Case& c) {
@@ -271,27 +360,21 @@ void write_case(std::ostream& out, const Case& c) {
         print_rect(out, probe.region);
         out << ' ' << probe.ceiling << '\n';
     }
-    for (const auto& phase : c.phases) {
-        out << "phase " << phase.start << '\n';
-        for (Edge edge : {Edge::west, Edge::east, Edge::south, Edge::north}) {
-            const auto b = phase.boundaries[static_cast<std::size_t>(edge)];
-            out << "side " << name(edge) << ' ' << name(b.kind);
-            if (b.kind != BoundaryKind::insulated) out << ' ' << b.value;
-            if (b.kind == BoundaryKind::film) out << ' ' << b.film_coefficient;
-            out << '\n';
-        }
-        for (const auto& load : phase.loads) {
-            out << "load " << load.name << ' ';
-            print_rect(out, load.region);
-            out << ' ' << load.watts << '\n';
-        }
-    }
+    write_phases(out, c.phases);
 }
 
-std::string case_key(const Case& input) {
+void write_amendments(std::ostream& out, const std::vector<Amendment>& amendments) {
+    for (const auto& change : amendments)
+        out << "amend " << change.from_key << ' ' << change.to_key << ' ' << change.at << ' '
+            << change.ordinal << '\n';
+}
+
+namespace {
+std::string digest(const Case& c, const std::vector<Amendment>* amendments) {
     std::ostringstream contents;
     contents.imbue(std::locale::classic());
-    write_case(contents, input);
+    write_case(contents, c);
+    if (amendments) write_amendments(contents, *amendments);
     std::uint64_t hash = 14695981039346656037ull;
     for (unsigned char byte : contents.str()) {
         hash ^= byte;
@@ -300,6 +383,15 @@ std::string case_key(const Case& input) {
     std::ostringstream result;
     result << std::hex << std::setfill('0') << std::setw(16) << hash;
     return result.str();
+}
+} // namespace
+
+std::string case_key(const Case& input) {
+    return digest(input, nullptr);
+}
+
+std::string case_key(const Case& input, const std::vector<Amendment>& amendments) {
+    return digest(input, &amendments);
 }
 
 } // namespace thermal

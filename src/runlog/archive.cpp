@@ -121,7 +121,12 @@ private:
 void write_state(std::ostream& out, const Run& run) {
     const auto& s = run.state();
     Writer writer(out);
-    writer.row([&](auto& row) { row << "coldplate 1 " << case_key(run.config()); });
+    writer.row([&](auto& row) { row << "coldplate 1 " << run.key(); });
+    for (const auto& change : run.amendments())
+        writer.row([&](auto& row) {
+            row << "amend " << change.from_key << ' ' << change.to_key << ' ' << change.at
+                << ' ' << change.ordinal;
+        });
     writer.row([&](auto& row) {
         row << "at " << s.ordinal << ' ' << s.time << ' ' << s.field.size() << ' ' << s.probes.size();
     });
@@ -163,7 +168,7 @@ void save_checkpoint(const std::filesystem::path& target, const Run& run) {
     std::filesystem::rename(stage.file(), target);
 }
 
-State read_checkpoint(std::istream& in, const Case& input) {
+State read_checkpoint(std::istream& in, const Case& input, const std::vector<Amendment>& amendments) {
     validate(input);
     Reader reader(in);
     auto header = reader.row("coldplate");
@@ -171,8 +176,21 @@ State read_checkpoint(std::istream& in, const Case& input) {
     std::string key;
     header >> version >> key;
     Reader::tail(header);
-    if (version != 1 || key != case_key(input))
+    if (version != 1 || key != case_key(input, amendments))
         throw std::runtime_error("checkpoint version or case key differs");
+
+    for (std::size_t recorded = 0; recorded < amendments.size(); ++recorded) {
+        auto record = reader.row("amend");
+        std::string from, to;
+        Amendment change;
+        record >> from >> to >> change.at >> change.ordinal;
+        Reader::tail(record);
+        const auto& expected = amendments[recorded];
+        if (from != expected.from_key || to != expected.to_key ||
+            change.at != expected.at || change.ordinal != expected.ordinal ||
+            (recorded > 0 && from != amendments[recorded - 1].to_key))
+            throw std::runtime_error("checkpoint amendment history differs");
+    }
 
     State state;
     std::size_t cells = 0, probes = 0;
@@ -211,6 +229,10 @@ State read_checkpoint(std::istream& in, const Case& input) {
     }
     reader.verify();
     return state;
+}
+
+State read_checkpoint(std::istream& in, const Case& input) {
+    return read_checkpoint(in, input, {});
 }
 
 } // namespace thermal

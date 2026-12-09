@@ -47,4 +47,8 @@ if(BUILD_TESTING)
     -DWORK=${CMAKE_CURRENT_BINARY_DIR}/cli-fixture
     -DENFORCE_RSS=$<NOT:$<BOOL:${THERMAL_ASAN}>>
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli.cmake)
+  add_test(NAME cli_continuation COMMAND ${CMAKE_COMMAND}
+    -DTOOL=$<TARGET_FILE:coldplate>
+    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/continue-fixture
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/continue.cmake)
 endif()

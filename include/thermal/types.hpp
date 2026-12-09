@@ -69,6 +69,14 @@ struct Case {
     std::vector<Probe> probes;
 };
 
+// One audited continuation record: the plan may only change from `at` onward.
+struct Amendment {
+    std::string from_key;
+    std::string to_key;
+    double at = 0;
+    std::size_t ordinal = 0;
+};
+
 constexpr std::size_t max_cells = 1024 * 1024;
 constexpr std::size_t max_steps = 2000000;
 
@@ -77,7 +85,9 @@ const char* name(Edge edge);
 const char* name(BoundaryKind kind);
 void validate(const Case& input);
 Case read_case(std::istream& stream);
+Case read_case(std::istream& stream, std::vector<Amendment>* amendments);
 void write_case(std::ostream& stream, const Case& input);
 std::string case_key(const Case& input);
+std::string case_key(const Case& input, const std::vector<Amendment>& amendments);
 
 } // namespace thermal
